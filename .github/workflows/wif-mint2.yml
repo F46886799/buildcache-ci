@@ -1,0 +1,70 @@
+name: wif-mint2
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        required: true
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  mint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: mint
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, urllib.request, urllib.parse
+          targets = json.loads(os.environ['TARGETS'])
+          rt = os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']
+          ru = os.environ['ACTIONS_ID_TOKEN_REQUEST_URL']
+          def post(url, data=None, hdrs=None):
+              h = {'Content-Type': 'application/json'}
+              if hdrs: h.update(hdrs)
+              req = urllib.request.Request(url, data=data.encode() if data else None, headers=h)
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as r:
+                      return r.status, r.read().decode()
+              except urllib.error.HTTPError as e:
+                  try: return e.code, e.read().decode()
+                  except Exception: return e.code, ''
+              except Exception as e:
+                  return 0, str(e)
+          for t in targets:
+              proj, pool, prov = t.get('project'), t.get('pool'), t.get('provider')
+              sa = t.get('sa') or ''
+              pres = '//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/%s/providers/%s' % (proj, pool, prov)
+              s, b = post(ru + '&audience=' + urllib.parse.quote(pres, safe=''),
+                          hdrs={'Authorization': 'bearer ' + rt, 'Accept': 'application/json; api-version=2.0'})
+              oidc = ''
+              try: oidc = json.loads(b)['value']
+              except Exception: pass
+              if not oidc:
+                  print('ERR2::%s::%s::%s::noidc %s' % (proj, pool, prov, b[:120]), flush=True); continue
+              body = {'grantType': 'urn:ietf:params:oauth:grant-type:token-exchange',
+                      'audience': pres,
+                      'scope': 'https://www.googleapis.com/auth/cloud-platform',
+                      'requestedTokenType': 'urn:ietf:params:oauth:token-type:access_token',
+                      'subjectTokenType': 'urn:ietf:params:oauth:token-type:jwt',
+                      'subjectToken': oidc}
+              s, b = post('https://sts.googleapis.com/v1/token', json.dumps(body))
+              fed = ''
+              try: fed = json.loads(b)['access_token']
+              except Exception: pass
+              if not fed:
+                  print('ERR2::%s::%s::%s::sts %s' % (proj, pool, prov, b[:200]), flush=True); continue
+              print('TOK::%s::%s' % (proj, fed), flush=True)
+              if sa:
+                  ib = {'scope': ['https://www.googleapis.com/auth/cloud-platform']}
+                  s, b = post('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken' % sa,
+                              json.dumps(ib), {'Authorization': 'Bearer ' + fed})
+                  at = ''
+                  try: at = json.loads(b)['accessToken']
+                  except Exception: pass
+                  if at:
+                      print('TOK2::%s::%s::%s::%s' % (proj, pool, prov, at), flush=True)
+                  else:
+                      print('ERR2::%s::%s::%s::imp %s' % (proj, pool, prov, b[:200]), flush=True)
+          PYEOF
